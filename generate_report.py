@@ -20,6 +20,102 @@ OUTPUT_DIR = os.path.expanduser("~/Downloads")
 
 # --- Analysis helpers ---
 
+def _decode_json(v):
+    """Best-effort decode of a JSON-string param; return dict/list, else the raw
+    value, else {}. Never raises."""
+    if v is None:
+        return {}
+    if isinstance(v, (dict, list)):
+        return v
+    try:
+        return json.loads(v)
+    except (json.JSONDecodeError, TypeError):
+        return v
+
+
+def _fmt_event_time(log_time, req_time):
+    """Prefer the SDK-provided _logTime (unix epoch) rendered as UTC; fall back to
+    the capture time. Never raises."""
+    if log_time not in (None, ""):
+        try:
+            from datetime import datetime, timezone
+            return datetime.fromtimestamp(int(float(log_time)), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        except (ValueError, OSError, TypeError, OverflowError):
+            pass
+    return str(req_time)[:19] if req_time else ""
+
+
+# Meta commerce-event fields shown first (value + currency go in the headline).
+_META_EVENT_KEY_ORDER = [
+    "fb_content_id", "fb_content_title", "fb_content_type", "fb_description",
+    "fb_iap_product_type", "fb_num_items", "fb_transaction_date", "fb_order_id",
+    "fb_mobile_launch_source",
+]
+_META_EVENT_LABELS = {
+    "fb_content_id": "content_id", "fb_content_title": "content_title",
+    "fb_content_type": "content_type", "fb_description": "description",
+    "fb_iap_product_type": "product_type", "fb_num_items": "num_items",
+    "fb_transaction_date": "transaction_date", "fb_order_id": "order_id",
+    "fb_mobile_launch_source": "launch_source", "_implicitlyLogged": "auto_logged",
+}
+# In the headline already (value/currency) or pure SDK noise -> not repeated in detail.
+_META_EVENT_NOISE = {"_ui", "_valueToSum", "fb_currency", "_logTime"}
+
+
+def format_meta_event_lines(ev):
+    """(headline, [(label, value), ...]) for one Meta business event {name, time, params}.
+
+    Surfaces the full commerce detail (value, currency, product id/title,
+    description, product type, num items, ...) so IAP events like
+    fb_mobile_initiated_checkout / fb_mobile_purchase / fb_mobile_purchase_failed
+    are itemized, not merely named."""
+    p = ev.get("params", {}) or {}
+    val, cur = p.get("_valueToSum"), p.get("fb_currency")
+    head = ev.get("name", "event")
+    if val not in (None, "") and cur:
+        head += f"  ({val} {cur})"
+    elif val not in (None, ""):
+        head += f"  (value={val})"
+    if ev.get("time"):
+        head += f"  @ {ev['time']}"
+    ordered = []
+    for k in _META_EVENT_KEY_ORDER:
+        if p.get(k) not in (None, ""):
+            ordered.append((_META_EVENT_LABELS.get(k, k), p[k]))
+    for k in sorted(p):
+        if k in _META_EVENT_KEY_ORDER or k in _META_EVENT_NOISE:
+            continue
+        ordered.append((_META_EVENT_LABELS.get(k, k), p[k]))
+    return head, ordered
+
+
+def format_adjust_event_lines(ev):
+    """(headline, [(label, value), ...]) for one Adjust event occurrence — the
+    events that run in parallel to the Meta commerce events (token, callback /
+    partner params, revenue, seq, time)."""
+    head = f"event_token={ev.get('token')}"
+    if ev.get("revenue") not in (None, ""):
+        head += f"  (revenue={ev['revenue']} {ev.get('currency') or ''}".rstrip() + ")"
+    if ev.get("time"):
+        head += f"  @ {ev['time']}"
+    ordered = []
+    cb = ev.get("callback_params")
+    if isinstance(cb, dict):
+        for k, v in cb.items():
+            ordered.append((f"callback.{k}", v))
+    elif cb:
+        ordered.append(("callback_params", cb))
+    pp = ev.get("partner_params")
+    if isinstance(pp, dict):
+        for k, v in pp.items():
+            ordered.append((f"partner.{k}", v))
+    elif pp:
+        ordered.append(("partner_params", pp))
+    if ev.get("seq") not in (None, ""):
+        ordered.append(("seq", ev["seq"]))
+    return head, ordered
+
+
 def analyze_meta(entries: list) -> dict:
     """Analyze Meta SDK requests."""
     result = {
@@ -29,6 +125,7 @@ def analyze_meta(entries: list) -> dict:
         "advanced_matching": False,
         "ud_content": {},
         "custom_events": [],
+        "business_events": [],
         "auto_events_only": True,
         "att_enabled": None,
         "idfa": None,
@@ -69,9 +166,18 @@ def analyze_meta(entries: list) -> dict:
                 events = json.loads(all_data["custom_events"]) if isinstance(all_data["custom_events"], str) else all_data["custom_events"]
                 for ev in events:
                     name = ev.get("_eventName", "unknown")
-                    result["custom_events"].append({"name": name, "params": {k: v for k, v in ev.items() if k != "_eventName"}})
+                    params = {k: v for k, v in ev.items() if k != "_eventName"}
+                    result["custom_events"].append({"name": name, "params": params})
                     if name not in auto_events:
                         result["auto_events_only"] = False
+                        # Keep every business/commerce event with its FULL params so
+                        # IAP events (fb_mobile_initiated_checkout, fb_mobile_purchase,
+                        # fb_mobile_purchase_failed, ...) are detailed in every report.
+                        result["business_events"].append({
+                            "name": name,
+                            "time": _fmt_event_time(params.get("_logTime"), r.get("time")),
+                            "params": params,
+                        })
             except (json.JSONDecodeError, TypeError):
                 pass
 
@@ -107,6 +213,7 @@ def analyze_adjust(entries: list) -> dict:
         "partner_params": {},
         "callback_params": {},
         "event_tokens": set(),
+        "events": [],
         "has_custom_events": False,
         "idfa": None,
         "att_status": None,
@@ -136,6 +243,18 @@ def analyze_adjust(entries: list) -> dict:
         if "event_token" in all_data:
             result["event_tokens"].add(all_data["event_token"])
             result["has_custom_events"] = True
+            # Capture each event OCCURRENCE with its full detail (callback/partner
+            # params, revenue, seq, time) so the Adjust events mirroring the Meta
+            # commerce events are itemized in every report, not just token-listed.
+            result["events"].append({
+                "token": all_data["event_token"],
+                "time": str(r.get("time", ""))[:19],
+                "callback_params": _decode_json(all_data.get("callback_params")),
+                "partner_params": _decode_json(all_data.get("partner_params")),
+                "revenue": all_data.get("revenue"),
+                "currency": all_data.get("currency"),
+                "seq": all_data.get("seq"),
+            })
 
         for k, v in all_data.items():
             if k.startswith("partner_params"):
@@ -895,11 +1014,128 @@ const { customerInfo, created } = await Purchases.logIn(user.id);""",
 }
 
 
+# Real money-in transactions: only these represent actual revenue.
+_META_REVENUE_EVENTS = {
+    "fb_mobile_purchase", "Purchase", "Subscribe", "fb_mobile_spent_credits",
+}
+# Funnel / intent / failure signals — NOT transactions (no money changed hands).
+# initiated_checkout = intent, purchase_failed = failed attempt, trials = $0 conversions.
+_META_FUNNEL_EVENTS = {
+    "fb_mobile_initiated_checkout", "fb_mobile_add_to_cart", "fb_mobile_add_payment_info",
+    "fb_mobile_add_to_wishlist", "fb_mobile_purchase_failed", "StartTrial",
+}
+
+
+def _meta_event_tier(me):
+    """Classify a Meta event: 'revenue' (real money-in), 'funnel' (intent/failure,
+    NOT a transaction), or 'other'. A funnel event never counts as revenue even if
+    it carries a _valueToSum (e.g. purchase_failed ships the attempted price)."""
+    name = me.get("name", "")
+    p = me.get("params", {}) or {}
+    if name in _META_FUNNEL_EVENTS:
+        return "funnel"
+    if name in _META_REVENUE_EVENTS:
+        return "revenue"
+    if p.get("_valueToSum") not in (None, "", 0, 0.0, "0") and p.get("fb_currency"):
+        return "revenue"
+    return "other"
+
+
+def _payload_values(d):
+    """Collect distinctive stringy leaf values from a params dict, for correlating
+    the 'same' logical event across SDKs. Skips pure 0/1 flags and blanks."""
+    out = set()
+    if isinstance(d, dict):
+        for v in d.values():
+            s = str(v).strip()
+            if s and s.lower() not in ("0", "1", "true", "false", "none", "off_thread"):
+                out.add(s.lower())
+    return out
+
+
+def analyze_cross_sdk(meta: dict, adjust: dict) -> dict:
+    """Compare the events each SDK actually received and flag asymmetries. The
+    headline case: Meta auto-logs IAP/commerce events from StoreKit, but they are
+    never forwarded to the Adjust MMP -> no revenue-based ROAS, incomplete SKAN CV.
+
+    Matching is evidence-based (shared payload values, e.g. an achievement id that
+    appears in both a Meta event and an Adjust callback), never a guessed name map,
+    because Adjust event tokens are opaque."""
+    result = {
+        "applicable": bool(meta.get("present") and adjust.get("present")),
+        "meta_events": [], "adjust_events": [],
+        "matched": [], "meta_only": [], "adjust_only": [],
+        "meta_has_revenue": False, "meta_has_funnel": False, "adjust_has_revenue": False,
+        "revenue_gap": False, "notes": [],
+    }
+    if not result["applicable"]:
+        return result
+
+    # Defensive: keep only well-formed event records so a malformed capture can
+    # never crash the analyzer (mirrors the "does not crash" guarantee elsewhere).
+    m_events = [e for e in (meta.get("business_events") or []) if isinstance(e, dict) and e.get("name")]
+    a_events = [e for e in (adjust.get("events") or []) if isinstance(e, dict) and e.get("token")]
+    result["meta_events"] = sorted({e["name"] for e in m_events})
+    result["adjust_events"] = sorted({e["token"] for e in a_events})
+
+    meta_valuesets = [(me, _payload_values(me.get("params", {}))) for me in m_events]
+    matched_meta, matched_adjust = set(), set()
+    for ai, ae in enumerate(a_events):
+        avs = _payload_values(ae.get("callback_params")) | _payload_values(ae.get("partner_params"))
+        for mi, (me, mvs) in enumerate(meta_valuesets):
+            if mi in matched_meta:
+                continue
+            shared = avs & mvs
+            if shared:
+                matched_meta.add(mi); matched_adjust.add(ai)
+                result["matched"].append({
+                    "meta": me["name"], "adjust": ae["token"],
+                    "basis": "shared payload: " + ", ".join(sorted(shared)),
+                })
+                break
+
+    result["meta_has_revenue"] = any(_meta_event_tier(me) == "revenue" for me in m_events)
+    result["meta_has_funnel"] = any(_meta_event_tier(me) == "funnel" for me in m_events)
+    result["adjust_has_revenue"] = any(ae.get("revenue") not in (None, "") for ae in a_events)
+
+    for mi, (me, _vs) in enumerate(meta_valuesets):
+        if mi in matched_meta:
+            continue
+        p = me.get("params", {})
+        result["meta_only"].append({
+            "name": me["name"], "tier": _meta_event_tier(me),
+            "value": p.get("_valueToSum"), "currency": p.get("fb_currency"),
+        })
+    for ai, ae in enumerate(a_events):
+        if ai not in matched_adjust:
+            result["adjust_only"].append({"token": ae["token"]})
+
+    # A real gap requires an actual money-in transaction on Meta that never reaches
+    # Adjust. Intent/failure signals alone are NOT enough to claim a revenue gap.
+    result["revenue_gap"] = result["meta_has_revenue"] and not result["adjust_has_revenue"]
+
+    if result["revenue_gap"]:
+        revenue_names = sorted({me["name"] for me in m_events if _meta_event_tier(me) == "revenue"})
+        result["notes"].append({"level": "high", "text":
+            "Meta receives real purchase/revenue events (" + ", ".join(revenue_names) + ") but Adjust "
+            "receives NO revenue event. Meta auto-logs IAP from StoreKit (implicitly logged); Adjust has "
+            "no auto-IAP and needs an explicit revenue event token. The MMP that attributes your installs "
+            "is blind to purchase value - no revenue-based ROAS, incomplete SKAN conversion values."})
+    elif result["meta_has_funnel"] and not result["adjust_has_revenue"]:
+        funnel_names = sorted({me["name"] for me in m_events if _meta_event_tier(me) == "funnel"})
+        result["notes"].append({"level": "info", "text":
+            "Meta captured purchase INTENT/FAILURE only (" + ", ".join(funnel_names) + ") - these are "
+            "funnel signals, not transactions, so no revenue conclusion can be drawn. No SUCCESSFUL "
+            "purchase was captured this session; re-capture a COMPLETED purchase to verify whether a real "
+            "fb_mobile_purchase reaches Adjust with setRevenue."})
+    return result
+
+
 # --- Markdown report ---
 
 def generate_markdown(meta: dict, adjust: dict, others: dict, app_name: str, platform: str,
                       appsflyer: dict = None, branch: dict = None, other_mmps: dict = None,
-                      paywall: dict = None, raw_capture: dict = None) -> str:
+                      paywall: dict = None, raw_capture: dict = None, cross: dict = None) -> str:
     code = CODE_EXAMPLES.get(platform, CODE_EXAMPLES["unity"])
     lines = []
     a = lines.append
@@ -911,6 +1147,18 @@ def generate_markdown(meta: dict, adjust: dict, others: dict, app_name: str, pla
         a("")
         for label, value in items:
             a(f"- {label}: `{value}`")
+        a("")
+
+    def md_events(heading, event_list, formatter):
+        if not event_list:
+            return
+        a(f"**{heading}:**")
+        a("")
+        for ev in event_list:
+            head, ordered = formatter(ev)
+            a(f"- **{head}**")
+            for label, value in ordered:
+                a(f"    - {label}: `{value}`")
         a("")
 
     a(f"# SDK Audit — {app_name}")
@@ -954,6 +1202,7 @@ def generate_markdown(meta: dict, adjust: dict, others: dict, app_name: str, pla
         a(f"**Events observed:** {', '.join(meta['event_names'])}")
         a("")
     md_idents(collect_identifiers(raw_capture, "meta") + collect_meta_device(raw_capture))
+    md_events("Business / commerce events (full detail)", meta.get("business_events"), format_meta_event_lines)
 
     # Adjust
     aj_extras = []
@@ -975,6 +1224,41 @@ def generate_markdown(meta: dict, adjust: dict, others: dict, app_name: str, pla
     a(f"| SKAdNetwork | {'OK' if adjust['skan_configured'] else 'NO'} |")
     a("")
     md_idents(collect_identifiers(raw_capture, "adjust"))
+    md_events("Events sent to Adjust (full detail)", adjust.get("events"), format_adjust_event_lines)
+
+    # Cross-SDK event coverage (Meta vs Adjust symmetry)
+    if cross and cross.get("applicable") and (cross["matched"] or cross["meta_only"] or cross["adjust_only"]):
+        a("### Cross-SDK event coverage (Meta vs Adjust)")
+        a("")
+        a(f"- Meta business events: {', '.join(cross['meta_events']) or 'none'}")
+        a(f"- Adjust events: {', '.join(cross['adjust_events']) or 'none'}")
+        a("")
+        if cross["matched"]:
+            a("**Sent to BOTH SDKs (symmetric):**")
+            a("")
+            for m in cross["matched"]:
+                a(f"- `{m['meta']}` (Meta) <-> `{m['adjust']}` (Adjust) — {m['basis']}")
+            a("")
+        if cross["meta_only"]:
+            a("**Only on Meta (NOT forwarded to Adjust):**")
+            a("")
+            _tier_tag = {"revenue": " — **real revenue**", "funnel": " — funnel/intent (not a transaction)"}
+            for mo in cross["meta_only"]:
+                val = f" ({mo['value']} {mo['currency']})" if mo.get("currency") else ""
+                a(f"- `{mo['name']}`{val}{_tier_tag.get(mo['tier'], '')}")
+            a("")
+        if cross["adjust_only"]:
+            a("**Only on Adjust (NOT sent to Meta):**")
+            a("")
+            for ao in cross["adjust_only"]:
+                a(f"- `{ao['token']}`")
+            a("")
+        for note in cross["notes"]:
+            if note["level"] == "high":
+                a(f"> **[!] {note['text']}**")
+            else:
+                a(f"> [i] {note['text']}")
+            a("")
 
     # AppsFlyer
     if appsflyer and appsflyer.get("present"):
@@ -1421,7 +1705,7 @@ def _latin1(s):
 
 def generate_pdf(meta: dict, adjust: dict, others: dict, app_name: str, platform: str, output_path: str,
                   appsflyer: dict = None, branch: dict = None, other_mmps: dict = None,
-                  paywall: dict = None, raw_capture: dict = None):
+                  paywall: dict = None, raw_capture: dict = None, cross: dict = None):
     from fpdf import FPDF
 
     code = CODE_EXAMPLES.get(platform, CODE_EXAMPLES["unity"])
@@ -1583,6 +1867,20 @@ def generate_pdf(meta: dict, adjust: dict, others: dict, app_name: str, platform
             self.ln(GAP_TIGHT)
             self.reset_style()
 
+        def events(self, heading, event_list, formatter):
+            """Itemize business/commerce events with their FULL params (value,
+            currency, product id, callback/partner params, ...)."""
+            if not event_list:
+                return
+            self.safe_text(f"  {heading}:", h=5.5, style="B", size=9, color=(90, 90, 90), gap=0)
+            for ev in event_list:
+                head, ordered = formatter(ev)
+                self.safe_text(f"    - {head}", h=5, style="B", size=9, color=(50, 50, 50), gap=0)
+                for label, value in ordered:
+                    self.safe_text(f"        {label}: {value}", h=5, size=9, color=(80, 80, 80), gap=0)
+            self.ln(GAP_TIGHT)
+            self.reset_style()
+
     pdf = AuditPDF()
     pdf.alias_nb_pages()
     pdf.set_auto_page_break(auto=True, margin=20)
@@ -1624,6 +1922,7 @@ def generate_pdf(meta: dict, adjust: dict, others: dict, app_name: str, platform
         has_idfa = meta["idfa"] and meta["idfa"] != "00000000-0000-0000-0000-000000000000"
         pdf.status_line("IDFA transmitted", "OK" if has_idfa else "NO (zeros)", ok=has_idfa)
         pdf.identifiers(collect_identifiers(raw_capture, "meta") + collect_meta_device(raw_capture))
+        pdf.events("Business / commerce events (full detail)", meta.get("business_events"), format_meta_event_lines)
 
     aj_extras_pdf = []
     if adjust.get("sdk_version"):
@@ -1639,6 +1938,36 @@ def generate_pdf(meta: dict, adjust: dict, others: dict, app_name: str, platform
         pdf.status_line("fb_anon_id (Meta link)", "OK" if adjust["fb_anon_id"] else "NO", ok=bool(adjust["fb_anon_id"]))
         pdf.status_line("SKAdNetwork", "configured" if adjust["skan_configured"] else "NO", ok=adjust["skan_configured"])
         pdf.identifiers(collect_identifiers(raw_capture, "adjust"))
+        pdf.events("Events sent to Adjust (full detail)", adjust.get("events"), format_adjust_event_lines)
+
+    # Cross-SDK event coverage (Meta vs Adjust symmetry)
+    if cross and cross.get("applicable") and (cross["matched"] or cross["meta_only"] or cross["adjust_only"]):
+        pdf.subsection("Cross-SDK Event Coverage (Meta vs Adjust)")
+        pdf.body_text("Meta business events: " + (", ".join(cross["meta_events"]) or "none"))
+        pdf.body_text("Adjust events: " + (", ".join(cross["adjust_events"]) or "none"))
+        if cross["matched"]:
+            pdf.safe_text("  Sent to BOTH SDKs (symmetric):", h=5.5, style="B", size=9, color=(90, 90, 90), gap=0)
+            for m in cross["matched"]:
+                pdf.safe_text(f"    - {m['meta']} (Meta) <-> {m['adjust']} (Adjust)  [{m['basis']}]",
+                              h=5, size=9, color=(60, 60, 60), gap=0)
+        if cross["meta_only"]:
+            pdf.safe_text("  Only on Meta (NOT forwarded to Adjust):", h=5.5, style="B", size=9, color=(90, 90, 90), gap=0)
+            _tier_tag = {"revenue": "  [real revenue]", "funnel": "  [funnel/intent - not a transaction]"}
+            _tier_col = {"revenue": COLOR_KO, "funnel": COLOR_HI_ORANGE}
+            for mo in cross["meta_only"]:
+                val = f" ({mo['value']} {mo['currency']})" if mo.get("currency") else ""
+                pdf.safe_text(f"    - {mo['name']}{val}{_tier_tag.get(mo['tier'], '')}", h=5, size=9,
+                              color=_tier_col.get(mo["tier"], (60, 60, 60)), gap=0)
+        if cross["adjust_only"]:
+            pdf.safe_text("  Only on Adjust (NOT sent to Meta):", h=5.5, style="B", size=9, color=(90, 90, 90), gap=0)
+            for ao in cross["adjust_only"]:
+                pdf.safe_text(f"    - {ao['token']}", h=5, size=9, color=(60, 60, 60), gap=0)
+        pdf.ln(GAP_TIGHT)
+        for note in cross["notes"]:
+            tag = "[!] " if note["level"] == "high" else "[i] "
+            col = COLOR_KO if note["level"] == "high" else COLOR_HI_ORANGE
+            pdf.safe_text(tag + note["text"], style="B", size=9, color=col, gap=GAP_TIGHT)
+        pdf.reset_style()
 
     if appsflyer and appsflyer.get("present"):
         af_extras_pdf = []
@@ -1874,6 +2203,16 @@ def generate_pdf(meta: dict, adjust: dict, others: dict, app_name: str, platform
         pdf.bold_text(f"{platform.title()} code:")
         pdf.code_block(code["adjust_events"])
 
+    if cross and cross.get("revenue_gap"):
+        reco_num += 1
+        pdf.subsection(f"{reco_num}. Forward purchase revenue to Adjust (HIGH PRIORITY)")
+        pdf.body_text("Meta auto-logs IAP/commerce events from StoreKit, but Adjust - your attribution "
+                      "MMP - receives no revenue event. Create a purchase event token in the Adjust "
+                      "Dashboard and fire it with setRevenue + setTransactionId on every successful "
+                      "StoreKit purchase, so revenue-based ROAS and SKAN conversion values are complete.")
+        pdf.bold_text(f"{platform.title()} code:")
+        pdf.code_block(code["adjust_events"])
+
     for name, info in others.items():
         if name == "RevenueCat" and info.get("anonymous"):
             reco_num += 1
@@ -1918,6 +2257,7 @@ def main():
     other_mmps = analyze_other_mmps(data.get("other_mmps", []))
     others = analyze_other(data.get("other_sdks", []))
     paywall = analyze_paywall_compliance(data.get("payment", []), data.get("other_sdks", []))
+    cross = analyze_cross_sdk(meta, adjust)
 
     # Auto-detect app name from bundle_id (try meta first, then appsflyer)
     app_name = args.app_name
@@ -1934,7 +2274,7 @@ def main():
     safe_name = re.sub(r"[^\w\-. ]", "_", app_name.lower())
     base = f"{safe_name}-sdk-audit-{today}"
 
-    extra = dict(appsflyer=appsflyer, branch=branch, other_mmps=other_mmps, paywall=paywall)
+    extra = dict(appsflyer=appsflyer, branch=branch, other_mmps=other_mmps, paywall=paywall, cross=cross)
 
     # Markdown
     md_path = os.path.join(args.output_dir, f"{base}.md")
@@ -1973,6 +2313,11 @@ def main():
         issues += 1
     if adjust["present"] and not adjust["has_custom_events"]:
         print("  [KO] Adjust Custom Events not sent")
+        issues += 1
+
+    # Cross-SDK coverage
+    if cross.get("revenue_gap"):
+        print("  [KO] Commerce/revenue events reach Meta but NOT Adjust (no revenue event)")
         issues += 1
 
     # AppsFlyer checks
