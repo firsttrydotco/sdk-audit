@@ -4,9 +4,9 @@ Most mobile user acquisition managers never verify what their developer's Meta S
 
 They assume "it's integrated" means "it works."
 
-I built a Claude Code prompt that runs a full SDK & attribution audit on any mobile app using mitmproxy.
+SDK Audit is an open-source tool for auditing mobile attribution and in-app purchase events, created and maintained by [Timothé Rey](https://github.com/timothe-rey), an independent Fractional Head of Mobile Growth.
 
-Plug it in, capture 1 session on your device, and it tells you exactly what fires, what's silent, and what's missing for AEM eligibility.
+It runs a full SDK & attribution audit on any mobile app using mitmproxy. Plug it in, capture 1 session on your device, and it tells you exactly what fires, what's silent, and what's missing for AEM eligibility.
 
 Takes 10 minutes. Beats weeks of back-and-forth with your dev team. Before you blame iOS privacy for your ROAS.
 
